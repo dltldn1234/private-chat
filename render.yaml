@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: private-chat
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
+    # Rooms live in RAM of one process: never scale beyond 1 instance.
+    numInstances: 1
