@@ -184,13 +184,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, rooms: Rooms) {
         }
     });
 
+    // When one direction ends, stop the other and wait for it to finish so
+    // our Receiver is really dropped. Never poll a finished JoinHandle again.
     tokio::select! {
-        _ = &mut send_task => recv_task.abort(),
-        _ = &mut recv_task => send_task.abort(),
+        _ = &mut send_task => {
+            recv_task.abort();
+            let _ = recv_task.await;
+        }
+        _ = &mut recv_task => {
+            send_task.abort();
+            let _ = send_task.await;
+        }
     }
-    // Wait until both tasks are gone so our Receiver is really dropped.
-    let _ = send_task.await;
-    let _ = recv_task.await;
 
     // Tell the others how many are left, then drop our last Sender handle.
     announce_presence(&presence_tx);
