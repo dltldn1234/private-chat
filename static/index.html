@@ -423,7 +423,13 @@
 
     // Random per-tab id, sent only inside the ciphertext to tell own messages apart.
     const clientId = crypto.randomUUID();
-    nickEl.value = '익명' + (Math.floor(Math.random() * 9000) + 1000);
+    // Nickname survives a refresh in this tab only (sessionStorage, never sent in plaintext).
+    let savedNick = null;
+    try { savedNick = sessionStorage.getItem('pc-nick'); } catch (_) {}
+    nickEl.value = savedNick || '익명' + (Math.floor(Math.random() * 9000) + 1000);
+    nickEl.addEventListener('change', () => {
+      try { sessionStorage.setItem('pc-nick', nickEl.value.trim().slice(0, 16)); } catch (_) {}
+    });
 
     try {
       const saved = sessionStorage.getItem('pc-ttl');
@@ -653,6 +659,15 @@
     });
 
     window.addEventListener('hashchange', () => location.reload());
+
+    // Close the socket cleanly on refresh/close so the server drops this
+    // connection right away instead of waiting for the idle timeout.
+    window.addEventListener('pagehide', () => {
+      leaving = true;
+      if (ws) ws.close(1000);
+    });
+    // Back/forward cache restores the page with a closed socket: start fresh.
+    window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 
     // ---------- boot ----------
     (async () => {

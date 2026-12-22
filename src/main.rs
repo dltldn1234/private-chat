@@ -3,7 +3,7 @@
 //! The server never sees plaintext or keys. It only relays opaque strings
 //! between WebSocket clients that joined the same room.
 
-use std::{env, sync::Arc};
+use std::{env, sync::Arc, time::Duration};
 
 use axum::{
     extract::{
@@ -28,6 +28,10 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Per-room broadcast buffer.
 const CHANNEL_CAPACITY: usize = 256;
+/// How often the server pings each client.
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+/// A client that sends nothing (not even a pong) for this long is dropped.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[tokio::main]
 async fn main() {
@@ -142,22 +146,34 @@ async fn handle_socket(socket: WebSocket, room_id: String, rooms: Rooms) {
 
     // room -> this client
     let mut send_task = tokio::spawn(async move {
+        // Periodic pings let us notice connections that vanished without a
+        // close frame (refresh behind a proxy, sleeping phone, lost Wi-Fi).
+        let mut ping = tokio::time::interval(PING_INTERVAL);
         loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    if sink.send(Message::Text(msg)).await.is_err() {
+            tokio::select! {
+                res = rx.recv() => match res {
+                    Ok(msg) => {
+                        if sink.send(Message::Text(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                },
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
                         break;
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
             }
         }
     });
 
     // this client -> room (opaque relay, never inspected)
     let mut recv_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
+        // Browsers answer pings automatically, so silence past the timeout
+        // means the client is gone.
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
             match msg {
                 Message::Text(text) => {
                     let _ = tx.send(text);
