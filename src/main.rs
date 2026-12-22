@@ -34,7 +34,8 @@ async fn main() {
     let rooms: Rooms = Arc::new(DashMap::new());
 
     let app = Router::new()
-        .route("/", get(root_redirect))
+        .route("/", get(lobby_page))
+        .route("/new", get(new_room))
         .route("/room/:room_id", get(room_page))
         .route("/ws/:room_id", get(ws_handler))
         .with_state(rooms);
@@ -55,19 +56,29 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-/// `/` -> issue a fresh room id and redirect.
-async fn root_redirect() -> Response {
+/// `/` -> lobby (create a room or join with an invite link).
+async fn lobby_page() -> Response {
+    html_page()
+}
+
+/// `/new` -> issue a fresh room id and redirect.
+async fn new_room() -> Response {
     let mut res = Redirect::temporary(&format!("/room/{}", Uuid::new_v4())).into_response();
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
-/// `/room/{room_id}` -> static SPA with hardened headers.
+/// `/room/{room_id}` -> same SPA; the client switches to chat mode.
 async fn room_page(Path(room_id): Path<String>) -> Response {
     if Uuid::parse_str(&room_id).is_err() {
         return Redirect::temporary("/").into_response();
     }
+    html_page()
+}
+
+/// Static SPA with hardened headers.
+fn html_page() -> Response {
     let headers = [
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
@@ -124,6 +135,8 @@ async fn handle_socket(socket: WebSocket, room_id: String, rooms: Rooms) {
             .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0);
         (entry.clone(), entry.subscribe())
     };
+    let presence_tx = tx.clone();
+    announce_presence(&presence_tx);
 
     let (mut sink, mut stream) = socket.split();
 
@@ -163,7 +176,21 @@ async fn handle_socket(socket: WebSocket, room_id: String, rooms: Rooms) {
     let _ = send_task.await;
     let _ = recv_task.await;
 
+    // Tell the others how many are left, then drop our last Sender handle.
+    announce_presence(&presence_tx);
+    drop(presence_tx);
+
     // Remove the room the moment nobody is listening. `remove_if` is atomic
     // with respect to joins, which subscribe while holding the entry lock.
     rooms.remove_if(&room_id, |_, sender| sender.receiver_count() == 0);
+}
+
+/// Broadcasts the current participant count. Chat payloads are Base64 and can
+/// never start with `{`, so clients tell this JSON apart unambiguously.
+/// It carries only a number, nothing about who joined.
+fn announce_presence(tx: &broadcast::Sender<String>) {
+    let count = tx.receiver_count();
+    if count > 0 {
+        let _ = tx.send(format!(r#"{{"type":"presence","count":{count}}}"#));
+    }
 }
